@@ -1,0 +1,5 @@
+# Version-control the scripts only.
+# Everything else (data/, results/, figures/, Archive/) stays local.
+/*
+!/.gitignore
+!/scripts/
