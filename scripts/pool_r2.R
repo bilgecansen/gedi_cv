@@ -1,16 +1,16 @@
 # =============================================================================
-# Recompute POOLED CV R2 from the per-fold metrics (no RF re-run needed).
-# dplyr version -- operates only on the small rf_metrics_*.csv files.
+# Recompute POOLED cross-validation metrics from the per-fold metrics (no RF
+# re-run needed). dplyr version -- operates only on the small rf_metrics_*.csv.
 #
-# Tiles with fewer than min_obs total observations are EXCLUDED from the
-# analysis (summary + plots), matching the intended >= 1000-obs tile threshold.
+# For each (year, tile, variable) the 5 out-of-fold blocks are pooled into one
+# set of metrics -- pooled MSE, RMSE, bias, NRMSE and R2 -- reconstructed
+# exactly from the stored per-fold sufficient stats (N, MSE, bias, mean_obs,
+# mean_pred, R2). MSE/bias/means pool by size-weighting; R2 uses the within+
+# between SS decomposition. These feed bias correction, inverse-MSE weighting of
+# overlapping tiles, and NRMSE comparison of tile performance across variables.
 #
-# For each kept (year, tile, response) the 5 out-of-fold blocks are pooled into
-# a single R2, reconstructed exactly from the stored per-fold sufficient stats:
-#   SS_res_f = N_f * MSE_f ; SS_tot_f = SS_res_f / (1 - R2_f)  (0 if R2 is NA)
-#   grand_mean = sum(N_f*mean_obs_f)/sum(N_f)
-#   SS_tot_pool = sum( SS_tot_f + N_f*(mean_obs_f - grand_mean)^2 )
-#   pooled_R2   = 1 - sum(SS_res_f) / SS_tot_pool
+# Tiles with fewer than min_obs total observations are EXCLUDED (>= 1000 tiles
+# only), matching the analysis threshold.
 # =============================================================================
 suppressPackageStartupMessages({
   library(dplyr); library(tidyr); library(readr); library(ggplot2)
@@ -23,17 +23,30 @@ years   <- c("2019","2020","2021","2022","2024")
 min_obs <- 1000          # tiles with fewer TOTAL observations are excluded
 dir.create("figures", showWarnings = FALSE)
 
-# Pool a group's per-fold rows into one R2; returns a 1-row data.frame so that
-# dplyr::summarise() unpacks it into pooled_R2 and totalN columns.
-pool_stats <- function(N, MSE, mean_obs, R2) {
+# Pool a group's per-fold rows into all pooled metrics, reconstructed exactly
+# from the stored per-fold sufficient stats (equals what you'd get from the raw
+# pooled out-of-fold predictions). MSE/bias/means are size-weighted; R2 uses the
+# within+between SS decomposition. Returns a 1-row data.frame so dplyr::summarise
+# unpacks it into columns. bias = predicted - observed (positive = over-predict).
+pool_stats <- function(N, MSE, bias, mean_obs, mean_pred, R2) {
+  totalN <- sum(N)
+  mo     <- sum(N * mean_obs)  / totalN          # grand mean observed
+  mp     <- sum(N * mean_pred) / totalN          # grand mean predicted
+  mse    <- sum(N * MSE)  / totalN               # pooled MSE
+  rmse   <- sqrt(mse)
+  bias_p <- sum(N * bias) / totalN               # pooled bias (pred - obs)
   ss_res_f <- N * MSE
   ss_tot_f <- ifelse(is.na(R2), 0, ss_res_f / (1 - R2))
   ss_tot_f[!is.finite(ss_tot_f)] <- 0            # guard R2 == 1 (perfect fold)
-  gm    <- sum(N * mean_obs) / sum(N)
-  SSres <- sum(ss_res_f)
-  SStot <- sum(ss_tot_f + N * (mean_obs - gm)^2)
-  data.frame(pooled_R2 = if (SStot > 0) 1 - SSres / SStot else NA_real_,
-             totalN    = sum(N))
+  SStot    <- sum(ss_tot_f + N * (mean_obs - mo)^2)
+  data.frame(N            = totalN,
+             mean_obs     = mo,
+             mean_pred    = mp,
+             pooled_bias  = bias_p,
+             pooled_MSE   = mse,
+             pooled_RMSE  = rmse,
+             pooled_NRMSE = if (mo != 0) rmse / mo else NA_real_,
+             pooled_R2    = if (SStot > 0) 1 - sum(ss_res_f) / SStot else NA_real_)
 }
 
 # ---- read + combine all years ---------------------------------------------
@@ -59,7 +72,7 @@ all <- all %>% semi_join(keep, by = c("yr", "Tile_ID"))   # keep tiles >= min_ob
 # ---- per-tile pooled R2 (for the plots) -----------------------------------
 tile_pool <- all %>%
   group_by(yr, Tile_ID, response) %>%
-  summarise(pool_stats(N, MSE, mean_obs, R2), .groups = "drop")
+  summarise(pool_stats(N, MSE, bias, mean_obs, mean_pred, R2), .groups = "drop")
 
 for (y in years) {
   aggp <- tile_pool %>%
@@ -89,7 +102,7 @@ med_tile <- tile_pool %>%
 # ---- (B) single globally-pooled R2 per variable-year ----------------------
 glob_w <- all %>%
   group_by(yr, response) %>%
-  summarise(pool_stats(N, MSE, mean_obs, R2), .groups = "drop") %>%
+  summarise(pool_stats(N, MSE, bias, mean_obs, mean_pred, R2), .groups = "drop") %>%
   select(yr, response, pooled_R2) %>%
   pivot_wider(names_from = yr, values_from = pooled_R2) %>%
   arrange(match(response, vars))
@@ -97,7 +110,7 @@ glob_w <- all %>%
 # ---- (C) single pooled R2 per variable, ALL YEARS combined ----------------
 overall <- all %>%
   group_by(response) %>%
-  summarise(pool_stats(N, MSE, mean_obs, R2), .groups = "drop") %>%
+  summarise(pool_stats(N, MSE, bias, mean_obs, mean_pred, R2), .groups = "drop") %>%
   mutate(pooled_R2 = round(pooled_R2, 3)) %>%
   arrange(match(response, vars))
 
@@ -118,9 +131,12 @@ print(as.data.frame(overall))
 cat("\n=== Pooled R2 per variable: annual + overall ===\n")
 print(as.data.frame(summary_tbl))
 
-write_csv(tile_pool,   "results/rf_pooled_r2_by_tile.csv")
+cat("\n=== per-tile pooled metrics (head) ===\n")
+print(head(as.data.frame(tile_pool)), digits = 4)
+
+write_csv(tile_pool,   "results/rf_pooled_metrics_by_tile.csv")
 write_csv(overall,     "results/rf_pooled_r2_allyears.csv")
 write_csv(summary_tbl, "results/rf_pooled_r2_summary.csv")
-cat("\nper-tile pooled R2  -> results/rf_pooled_r2_by_tile.csv\n")
-cat("all-years pooled R2 -> results/rf_pooled_r2_allyears.csv\n")
-cat("annual + overall    -> results/rf_pooled_r2_summary.csv\n")
+cat("\nper-tile pooled metrics -> results/rf_pooled_metrics_by_tile.csv\n")
+cat("all-years pooled R2     -> results/rf_pooled_r2_allyears.csv\n")
+cat("annual + overall        -> results/rf_pooled_r2_summary.csv\n")

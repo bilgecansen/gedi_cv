@@ -89,19 +89,29 @@ compute_metrics <- function(obs, pred) {
   )
 }
 
-# Pooled CV R2 reconstructed from per-fold sufficient stats (N, MSE, mean_obs,
-# per-fold R2): pools all out-of-fold blocks into one R2, which is more robust
-# than averaging per-fold R2. Returns pooled_R2 and total N.
-pool_stats <- function(N, MSE, mean_obs, R2) {
+# Pool a group's per-fold rows into all pooled metrics (same reconstruction as
+# scripts/pool_r2.R). MSE/bias/means pool by size-weighting; R2 uses the within+
+# between SS decomposition. bias = predicted - observed. Returns a 1-row
+# data.frame so dplyr::summarise() unpacks it into columns (the plot uses R2).
+pool_stats <- function(N, MSE, bias, mean_obs, mean_pred, R2) {
+  totalN <- sum(N)
+  mo     <- sum(N * mean_obs)  / totalN
+  mp     <- sum(N * mean_pred) / totalN
+  mse    <- sum(N * MSE)  / totalN
+  rmse   <- sqrt(mse)
+  bias_p <- sum(N * bias) / totalN
   ss_res_f <- N * MSE
   ss_tot_f <- ifelse(is.na(R2), 0, ss_res_f / (1 - R2))
   ss_tot_f[!is.finite(ss_tot_f)] <- 0            # guard R2 == 1 (perfect fold)
-  gm    <- sum(N * mean_obs) / sum(N)
-  SSres <- sum(ss_res_f)
-  SStot <- sum(ss_tot_f + N * (mean_obs - gm)^2)
-  # 1-row data.frame so dplyr::summarise() unpacks it into pooled_R2 + totalN
-  data.frame(pooled_R2 = if (SStot > 0) 1 - SSres / SStot else NA_real_,
-             totalN    = sum(N))
+  SStot    <- sum(ss_tot_f + N * (mean_obs - mo)^2)
+  data.frame(N            = totalN,
+             mean_obs     = mo,
+             mean_pred    = mp,
+             pooled_bias  = bias_p,
+             pooled_MSE   = mse,
+             pooled_RMSE  = rmse,
+             pooled_NRMSE = if (mo != 0) rmse / mo else NA_real_,
+             pooled_R2    = if (SStot > 0) 1 - sum(ss_res_f) / SStot else NA_real_)
 }
 
 # ---------------------------------------------------------------------------
@@ -212,7 +222,7 @@ for (yr in years) {
   # pooled_R2 and totalN columns, one row per (Tile_ID, response) group.
   agg <- results %>%
     group_by(Tile_ID, response) %>%
-    summarise(pool_stats(N, MSE, mean_obs, R2), .groups = "drop") %>%
+    summarise(pool_stats(N, MSE, bias, mean_obs, mean_pred, R2), .groups = "drop") %>%
     filter(!is.na(pooled_R2)) %>%    # all tiles here already have >= min_tile_obs
     mutate(response = factor(response, levels = response_vars),
            Tile_ID  = factor(Tile_ID, levels = sort(unique(Tile_ID))))
